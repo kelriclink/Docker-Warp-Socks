@@ -12,18 +12,54 @@ WARP_SERVER="${WARP_SERVER:-$_WARP_SERVER}"
 WARP_PORT="${WARP_PORT:-$_WARP_PORT}"
 NET_PORT="${NET_PORT:-$_NET_PORT}"
 
-RESPONSE=$(curl -fsSL bit.ly/create-cloudflare-warp | sh -s)
-CF_CLIENT_ID=$(echo "$RESPONSE" | grep -o '"client":"[^"]*' | cut -d'"' -f4 | head -n 1)
+# ✅ Direct API call - no dependency on bit.ly or external scripts
+echo "🔄 Generating WARP credentials..."
+
+CF_WARP_BASE="https://api.cloudflareclient.com/v0a2025/reg"
+
+TOS=$(date --utc +"%Y-%m-%dT%H:%M:%S.%3NZ" | awk '{print substr($0, 1, length($0)-1)"-02:00"}')
+
+SECRET_KEY=$(openssl genpkey -algorithm X25519)
+
+private_key=$(echo "$SECRET_KEY" | openssl pkey -outform DER | tail -c 32 | base64)
+public_key=$(echo "$SECRET_KEY" | openssl pkey -pubout -outform DER | tail -c 32 | base64)
+
+WARP_PAYLOAD='{
+    "tos": "'"$TOS"'",
+    "key": "'"$public_key"'",
+    "referrer": "'"$_REF"'"
+}'
+
+echo "📡 Calling Cloudflare API..."
+RESPONSE=$(curl -fsSL -X POST "$CF_WARP_BASE" \
+    -H "Content-Type: application/json" \
+    -d "$WARP_PAYLOAD")
+
+echo "📦 Response received, parsing credentials..."
+
+CF_ACCOUNT_ID=$(echo "$RESPONSE" | grep -o '"id":"[^"]*' | cut -d'"' -f4 | head -n 1)
+CF_TOKEN_ID=$(echo "$RESPONSE" | grep -o '"token":"[^"]*' | cut -d'"' -f4 | head -n 1)
+CF_LICENSE=$(echo "$RESPONSE" | grep -o '"license":"[^"]*' | cut -d'"' -f4 | head -n 1)
+CF_CLIENT_ID=$(echo "$RESPONSE" | grep -o '"client_id":"[^"]*' | cut -d'"' -f4 | head -n 1)
+CF_PUBLIC_KEY=$(echo "$RESPONSE" | grep -o '"public_key":"[^"]*' | cut -d'"' -f4 | head -n 1)
 CF_ADDR_V4=$(echo "$RESPONSE" | grep -o '"v4":"[^"]*' | cut -d'"' -f4 | tail -n 1)
 CF_ADDR_V6=$(echo "$RESPONSE" | grep -o '"v6":"[^"]*' | cut -d'"' -f4 | tail -n 1)
 
-CF_PUBLIC_KEY=$(echo "$RESPONSE" | grep -o '"key":"[^"]*' | cut -d'"' -f4 | head -n 1)
-CF_PRIVATE_KEY=$(echo "$RESPONSE" | grep -o '"secret":"[^"]*' | cut -d'"' -f4 | head -n 1)
+# Use locally generated private key
+CF_PRIVATE_KEY="$private_key"
 
-if [ -z "$CF_CLIENT_ID" ] || [ -z "$CF_PUBLIC_KEY" ] || [ -z "$CF_PRIVATE_KEY" ]; then
-    echo "Error: failed to parse WARP credentials" >&2
+# ✅ Validate required credentials
+if [ -z "$CF_CLIENT_ID" ] || [ -z "$CF_PUBLIC_KEY" ] || [ -z "$CF_PRIVATE_KEY" ] || [ -z "$CF_ADDR_V4" ] || [ -z "$CF_ADDR_V6" ]; then
+    echo "❌ Error: failed to parse WARP credentials" >&2
+    echo "📋 Full response: $RESPONSE" >&2
     exit 1
 fi
+
+echo "✅ WARP credentials obtained successfully"
+echo "   Account ID: $CF_ACCOUNT_ID"
+echo "   Client ID: $CF_CLIENT_ID"
+echo "   IPv4: $CF_ADDR_V4"
+echo "   IPv6: $CF_ADDR_V6"
 
 reserved=$(echo "$CF_CLIENT_ID" | base64 -d | od -An -t u1 | awk '{print "["$1", "$2", "$3"]"}' | head -n 1)
 
@@ -127,6 +163,7 @@ PROXY_PART='
 '
 
 
+echo "⚙️  Generating sing-box config..."
 cat <<EOF | tee /etc/sing-box/config.json
 {
     "dns": {
@@ -159,4 +196,5 @@ if [ ! -e "/usr/bin/rws-cli-v5" ]; then
     printf '#!/bin/sh\nexec sing-box -c /etc/sing-box/config.json run\n' > /usr/bin/rws-cli-v5 && chmod +x /usr/bin/rws-cli-v5
 fi
 
+echo "🚀 Starting sing-box..."
 exec "$@"
